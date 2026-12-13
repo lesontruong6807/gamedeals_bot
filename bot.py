@@ -13,10 +13,11 @@ STORES = {"1": "Steam", "25": "Epic Games"}
 MIN_PCT = 90              # giảm tối thiểu (100% = miễn phí luôn được báo)
 STEAM_MIN_PRICE = 15.0    # Steam 90-99%: giá gốc tối thiểu (USD), tránh game rác
 STEAM_MIN_RATING = 80     # Steam 90-99%: % đánh giá tích cực tối thiểu
-STEAM_MIN_REVIEWS = 1000  # Steam 90-99%: số đánh giá tối thiểu (Epic chỉ báo game free 100%)
-MAX_PER_RUN = 8           # tối đa số tin mỗi lần chạy (phần còn lại để lần sau)
-FIRST_RUN_MAX = 5         # lần chạy đầu tiên: chỉ gửi tối đa chừng này deal 90-99%
+STEAM_MIN_REVIEWS = 1000  # Steam 90-99%: số đánh giá tối thiểu
+EPIC_MIN_PRICE = 20.0     # Epic: chỉ báo game miễn phí 100% có giá gốc từ mức này
 FORGET_DAYS = 3           # deal biến mất quá lâu mới coi là kết thúc (để báo lại khi sale lại)
+IMG_WIDTH = 320           # độ rộng ảnh (px) của tin game miễn phí
+CHUNK = 3800              # độ dài tối đa mỗi tin danh sách (Telegram cho 4096)
 # -----------------------------------------------------
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,10 +78,10 @@ def is_free(d):
 def qualifies(d):
     if d.get("storeID") not in STORES or num(d["savings"]) < MIN_PCT:
         return False
+    if d["storeID"] != "1":  # Epic: chỉ game miễn phí 100% có giá gốc từ EPIC_MIN_PRICE
+        return is_free(d) and num(d["normalPrice"]) >= EPIC_MIN_PRICE
     if is_free(d):
         return True
-    if d["storeID"] != "1":  # Epic: chỉ báo game miễn phí 100%
-        return False
     return (num(d["normalPrice"]) >= STEAM_MIN_PRICE
             and num(d.get("steamRatingPercent")) >= STEAM_MIN_RATING
             and num(d.get("steamRatingCount")) >= STEAM_MIN_REVIEWS)
@@ -129,28 +130,54 @@ def build(d):
     return info
 
 
-def fmt(i, with_desc=True):
-    e = lambda t: html.escape(t, quote=False)
-    lines = [f"🎮 <b>{e(i['title'])}</b> · {i['store']}"]
-    if i["cur"] == 0:
-        lines.append(f"🆓 <b>MIỄN PHÍ 100%</b> (giá gốc ${i['orig']:,.2f})")
-    else:
-        lines.append(f"🔥 <b>Giảm {i['pct']}%</b>: <b>${i['cur']:,.2f}</b>  <s>${i['orig']:,.2f}</s>")
+def esc(t):
+    return html.escape(t, quote=False)
+
+
+def meta_line(i):
+    parts = []
     if i["rating"]:
-        txt, pct, cnt = i["rating"]
-        extra = f" · Metacritic {i['meta']}" if i["meta"] else ""
-        lines.append(f"⭐ {e(txt)} {pct}% ({cnt:,} đánh giá){extra}".replace("  ", " "))
-    elif i["meta"]:
-        lines.append(f"⭐ Metacritic {i['meta']}")
-    tags = ", ".join(i["genres"])
-    if tags or i["release"]:
-        lines.append("🏷 " + " · ".join(x for x in (e(tags) if tags else "",
-                                                    f"Phát hành: {e(str(i['release']))}" if i["release"] else "") if x))
-    if with_desc and i["desc"]:
-        desc = i["desc"] if len(i["desc"]) <= 220 else i["desc"][:217].rstrip() + "..."
-        lines.append("📝 " + e(desc))
+        _, pct, cnt = i["rating"]
+        parts.append(f"⭐ {pct}% tích cực ({cnt:,})")
+    if i["meta"]:
+        parts.append(f"Metacritic {i['meta']}")
+    if i["genres"]:
+        parts.append(esc(", ".join(i["genres"])))
+    if i["release"]:
+        parts.append(esc(str(i["release"])[-4:] if len(str(i["release"])) >= 4 else str(i["release"])))
+    return " · ".join(parts)
+
+
+def fmt_free(i):
+    lines = [f"🆓 <b>{esc(i['title'])}</b> · {i['store']}",
+             f"<b>MIỄN PHÍ 100%</b> (giá gốc ${i['orig']:,.2f})"]
+    if meta_line(i):
+        lines.append(meta_line(i))
+    if i["desc"]:
+        d = i["desc"] if len(i["desc"]) <= 160 else i["desc"][:157].rstrip() + "..."
+        lines.append(esc(d))
     lines.append(f"🔗 {i['link']}")
     return "\n".join(lines)
+
+
+def fmt_line(i):
+    lines = [f"<b>{esc(i['title'])}</b> — <b>-{i['pct']}%</b> · ${i['cur']:,.2f} <s>${i['orig']:,.2f}</s>"]
+    m = meta_line(i)
+    link = f'<a href="{esc(i["link"])}">Xem</a>'
+    lines.append(f"{m} · {link}" if m else link)
+    return "\n".join(lines)
+
+
+def chunks(header, blocks):
+    """Ghép các khối thành nhiều tin, mỗi tin không quá CHUNK ký tự."""
+    msgs, cur = [], header
+    for b in blocks:
+        if len(cur) + len(b) + 2 > CHUNK and cur != header:
+            msgs.append(cur)
+            cur = header + " (tiếp)"
+        cur += "\n\n" + b
+    msgs.append(cur)
+    return msgs
 
 
 def tg(method, fields):
@@ -163,17 +190,22 @@ def tg(method, fields):
         raise
 
 
+def small(url):
+    return "https://wsrv.nl/?" + urllib.parse.urlencode({"url": url, "w": IMG_WIDTH, "output": "jpg"})
+
+
 def send(text, dry, image=None):
     if dry:
-        print(("[ảnh: %s]\n" % image if image else "") + text, "\n" + "-" * 40)
+        print(("[ảnh nhỏ: %s]\n" % image if image else "") + text, "\n" + "-" * 40)
         return
     chat = os.environ["TELEGRAM_CHAT_ID"].strip()
     if image and len(text) <= 1024:  # giới hạn caption của Telegram
-        try:
-            tg("sendPhoto", {"chat_id": chat, "photo": image, "caption": text, "parse_mode": "HTML"})
-            return
-        except Exception:
-            pass  # ảnh hoặc định dạng lỗi -> thử tin chữ
+        for photo in (small(image), image):  # ảnh thu nhỏ trước, rồi ảnh gốc
+            try:
+                tg("sendPhoto", {"chat_id": chat, "photo": photo, "caption": text, "parse_mode": "HTML"})
+                return
+            except Exception:
+                pass
     try:
         tg("sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML",
                            "disable_web_page_preview": "true"})
@@ -186,36 +218,37 @@ def load(path):
     return json.load(open(path)) if os.path.exists(path) else {}
 
 
-def run(dry, src):
-    first = not os.path.exists(STATE)
+def run(dry, src, full=False):
     now = time.time()
     seen = {k: v for k, v in load(STATE).items() if now - v["t"] < FORGET_DAYS * 86400}
     cands = sorted((d for d in fetch(src) if qualifies(d)), key=rank)
-    sent = nonfree = 0
+    free_items, list_items = [], []
     for d in cands:
         key, free = f"{d['storeID']}:{d['gameID']}", is_free(d)
         prev = seen.get(key)
-        if prev and (prev["free"] or not free):  # đã báo, không có gì mới
+        if not full and prev and (prev["free"] or not free):  # đã báo, không có gì mới
             prev["t"] = now
             continue
-        if first and not free and nonfree >= FIRST_RUN_MAX:
-            seen[key] = {"t": now, "free": free}  # lần đầu: ghi nhớ im lặng
-            continue
-        if sent >= MAX_PER_RUN:
-            continue  # chưa đánh dấu -> lần chạy sau sẽ báo tiếp
         seen[key] = {"t": now, "free": free}
         info = build(d)
-        if info is None:
+        if info is None:  # Steam xác nhận deal đã hết
             continue
-        text = fmt(info)
-        if len(text) > 1024:
-            text = fmt(info, with_desc=False)
-        send(text, dry, info["image"])
-        sent += 1
-        nonfree += 0 if free else 1
-        if not dry:
-            time.sleep(1)
-    if not dry:
+        (free_items if info["cur"] == 0 else list_items).append(info)
+        if not dry and not src:
+            time.sleep(0.3)  # nhẹ tay với API của Steam
+    pause = 0 if dry else 1
+    for i in free_items:
+        send(fmt_free(i), dry, i["image"])
+        time.sleep(pause)
+    if list_items:
+        title = "Danh sách đầy đủ" if full else "Deal mới"
+        head = f"<b>{title}: {len(list_items)} game giảm từ {MIN_PCT}%</b>"
+        for m in chunks(head, [fmt_line(i) for i in list_items]):
+            send(m, dry)
+            time.sleep(pause)
+    if full and not free_items and not list_items:
+        send("<b>Danh sách đầy đủ</b>\n\nHiện chưa có game nào đạt tiêu chí.", dry)
+    if not dry and not full:
         json.dump(seen, open(STATE, "w"))
     return cands
 
@@ -234,9 +267,10 @@ def explain(ex):
 def main():
     dry = "--dry-run" in sys.argv
     src = sys.argv[sys.argv.index("--file") + 1] if "--file" in sys.argv else None
+    full = "--full" in sys.argv or os.environ.get("FULL_LIST", "").lower() == "true"
     status, now, changed = load(STATUS), time.time(), False
     try:
-        cands = run(dry, src)
+        cands = run(dry, src, full)
     except Exception as ex:
         if now - status.get("last_error_sent", 0) >= ERROR_COOLDOWN_H * 3600:
             try:

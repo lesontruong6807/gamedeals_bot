@@ -2,7 +2,12 @@ name: game-deals
 on:
   schedule:
     - cron: "20 */3 * * *"   # mỗi 3 giờ (UTC)
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      full_list:
+        description: "Gửi danh sách đầy đủ tất cả deal hiện tại (bỏ qua bộ nhớ)"
+        type: boolean
+        default: false
 permissions:
   contents: write
 concurrency:
@@ -17,6 +22,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FULL_LIST: ${{ inputs.full_list }}
       - if: always()
         run: |
           git config user.name bot && git config user.email bot@users.noreply.github.com
