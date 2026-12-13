@@ -17,6 +17,8 @@ STEAM_MIN_REVIEWS = 1000  # Steam 90-99%: số đánh giá tối thiểu
 EPIC_MIN_PRICE = 20.0     # Epic: chỉ báo game miễn phí 100% có giá gốc từ mức này
 FORGET_DAYS = 3           # deal biến mất quá lâu mới coi là kết thúc (để báo lại khi sale lại)
 IMG_WIDTH = 320           # độ rộng ảnh (px) của tin game miễn phí
+SEND_IMAGES = True        # True: mỗi game 1 thẻ có ảnh nhỏ; False: gom thành danh sách chữ
+STORE_TAG = {"Steam": "🟦 Steam", "Epic Games": "⬛ Epic"}  # nhãn phân biệt cửa hàng
 CHUNK = 3800              # độ dài tối đa mỗi tin danh sách (Telegram cho 4096)
 # -----------------------------------------------------
 
@@ -148,20 +150,25 @@ def meta_line(i):
     return " · ".join(parts)
 
 
-def fmt_free(i):
-    lines = [f"🆓 <b>{esc(i['title'])}</b> · {i['store']}",
-             f"<b>MIỄN PHÍ 100%</b> (giá gốc ${i['orig']:,.2f})"]
+def fmt_card(i):
+    tag = STORE_TAG.get(i["store"], i["store"])
+    lines = [f"{tag} · <b>{esc(i['title'])}</b>"]
+    if i["cur"] == 0:
+        lines.append(f"🆓 <b>MIỄN PHÍ 100%</b> (giá gốc ${i['orig']:,.2f})")
+    else:
+        lines.append(f"🔥 <b>-{i['pct']}%</b> · <b>${i['cur']:,.2f}</b> <s>${i['orig']:,.2f}</s>")
     if meta_line(i):
         lines.append(meta_line(i))
-    if i["desc"]:
+    if i["cur"] == 0 and i["desc"]:
         d = i["desc"] if len(i["desc"]) <= 160 else i["desc"][:157].rstrip() + "..."
         lines.append(esc(d))
-    lines.append(f"🔗 {i['link']}")
+    lines.append(f'<a href="{esc(i["link"])}">Xem trên {i["store"]}</a>')
     return "\n".join(lines)
 
 
 def fmt_line(i):
-    lines = [f"<b>{esc(i['title'])}</b> — <b>-{i['pct']}%</b> · ${i['cur']:,.2f} <s>${i['orig']:,.2f}</s>"]
+    tag = STORE_TAG.get(i["store"], i["store"])
+    lines = [f"{tag} · <b>{esc(i['title'])}</b> — <b>-{i['pct']}%</b> · ${i['cur']:,.2f} <s>${i['orig']:,.2f}</s>"]
     m = meta_line(i)
     link = f'<a href="{esc(i["link"])}">Xem</a>'
     lines.append(f"{m} · {link}" if m else link)
@@ -180,12 +187,15 @@ def chunks(header, blocks):
     return msgs
 
 
-def tg(method, fields):
+def tg(method, fields, retry=True):
     tok = os.environ["TELEGRAM_BOT_TOKEN"].strip()
     data = urllib.parse.urlencode(fields).encode()
     try:
         urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/{method}", data, timeout=30)
     except urllib.error.HTTPError as ex:
+        if ex.code == 429 and retry:  # gửi quá nhanh -> chờ theo yêu cầu của Telegram rồi thử lại
+            time.sleep(min(int(ex.headers.get("Retry-After", "5")) + 1, 60))
+            return tg(method, fields, retry=False)
         print(f"Telegram {method} lỗi {ex.code}: {ex.read().decode('utf-8', 'replace')[:300]}")
         raise
 
@@ -194,24 +204,27 @@ def small(url):
     return "https://wsrv.nl/?" + urllib.parse.urlencode({"url": url, "w": IMG_WIDTH, "output": "jpg"})
 
 
-def send(text, dry, image=None):
+def send(text, dry, image=None, silent=False):
     if dry:
-        print(("[ảnh nhỏ: %s]\n" % image if image else "") + text, "\n" + "-" * 40)
+        print(("[ảnh nhỏ: %s]\n" % image if image else "") + ("[im lặng]\n" if silent else "") + text,
+              "\n" + "-" * 40)
         return
     chat = os.environ["TELEGRAM_CHAT_ID"].strip()
+    extra = {"disable_notification": "true"} if silent else {}
     if image and len(text) <= 1024:  # giới hạn caption của Telegram
         for photo in (small(image), image):  # ảnh thu nhỏ trước, rồi ảnh gốc
             try:
-                tg("sendPhoto", {"chat_id": chat, "photo": photo, "caption": text, "parse_mode": "HTML"})
+                tg("sendPhoto", {"chat_id": chat, "photo": photo, "caption": text,
+                                 "parse_mode": "HTML", **extra})
                 return
             except Exception:
                 pass
     try:
         tg("sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML",
-                           "disable_web_page_preview": "true"})
+                           "disable_web_page_preview": "true", **extra})
     except urllib.error.HTTPError:  # lỗi định dạng HTML -> gửi chữ thường
         plain = html.unescape(re.sub(r"<[^>]+>", "", text))
-        tg("sendMessage", {"chat_id": chat, "text": plain, "disable_web_page_preview": "true"})
+        tg("sendMessage", {"chat_id": chat, "text": plain, "disable_web_page_preview": "true", **extra})
 
 
 def load(path):
@@ -236,17 +249,30 @@ def run(dry, src, full=False):
         (free_items if info["cur"] == 0 else list_items).append(info)
         if not dry and not src:
             time.sleep(0.3)  # nhẹ tay với API của Steam
-    pause = 0 if dry else 1
-    for i in free_items:
-        send(fmt_free(i), dry, i["image"])
-        time.sleep(pause)
-    if list_items:
+    pause = 0 if dry else 1.1
+    total = len(free_items) + len(list_items)
+    if total:
         title = "Danh sách đầy đủ" if full else "Deal mới"
-        head = f"<b>{title}: {len(list_items)} game giảm từ {MIN_PCT}%</b>"
-        for m in chunks(head, [fmt_line(i) for i in list_items]):
-            send(m, dry)
+        summary = f"<b>{title}: {total} game</b>"
+        if free_items:
+            summary += f"\n🆓 {len(free_items)} game miễn phí 100%"
+        if list_items:
+            summary += f"\n🔥 {len(list_items)} game Steam giảm từ {MIN_PCT}%"
+        send(summary, dry)
+        time.sleep(pause)
+        for i in free_items:
+            send(fmt_card(i), dry, i["image"])
             time.sleep(pause)
-    if full and not free_items and not list_items:
+        if SEND_IMAGES:
+            for i in list_items:  # thẻ có ảnh nhỏ, gửi im lặng để không rung máy liên tục
+                send(fmt_card(i), dry, i["image"], silent=True)
+                time.sleep(pause)
+        elif list_items:
+            for m in chunks(f"<b>{len(list_items)} game giảm từ {MIN_PCT}%</b>",
+                            [fmt_line(i) for i in list_items]):
+                send(m, dry)
+                time.sleep(pause)
+    elif full:
         send("<b>Danh sách đầy đủ</b>\n\nHiện chưa có game nào đạt tiêu chí.", dry)
     if not dry and not full:
         json.dump(seen, open(STATE, "w"))
