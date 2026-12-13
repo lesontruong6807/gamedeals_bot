@@ -24,14 +24,22 @@ STATE = os.path.join(HERE, "state.json")
 STATUS = os.path.join(HERE, "status.json")
 HEARTBEAT_DAYS = 7
 ERROR_COOLDOWN_H = 24
-UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+UA = {"User-Agent": "gamedeals-telegram-bot/1.0 (+https://github.com/lesontruong6807/gamedeals_bot)",
       "Accept": "application/json"}
 
 
-def get_json(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+def get_json(url, tries=3):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as ex:
+            body = ex.read()[:200].decode("utf-8", "replace")
+            print(f"HTTP {ex.code} từ {url} (lần {i + 1}/{tries}): {body}")
+            if i == tries - 1 or ex.code in (401, 403, 404):
+                raise
+            time.sleep(3 * (i + 1))
 
 
 def fetch(src):
@@ -41,7 +49,13 @@ def fetch(src):
     for page in range(40):
         q = urllib.parse.urlencode({"storeID": "1,25", "onSale": 1, "sortBy": "Savings",
                                     "pageSize": 60, "pageNumber": page})
-        rows = get_json(f"{CS_API}?{q}")
+        try:
+            rows = get_json(f"{CS_API}?{q}")
+        except urllib.error.HTTPError:
+            if out:  # đã có dữ liệu các trang đầu (mức giảm cao nhất) -> dùng tạm
+                print(f"Bỏ qua trang {page}, dùng {len(out)} deal đã lấy.")
+                break
+            raise
         out += rows
         if not rows or float(rows[-1]["savings"]) < MIN_PCT:
             break
