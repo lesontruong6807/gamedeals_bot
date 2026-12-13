@@ -3,7 +3,7 @@
 
 Nguồn: CheapShark (giá Steam + Epic), Steam appdetails (xác minh giá + thông tin game).
 """
-import html, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import html, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 CS_API = "https://www.cheapshark.com/api/1.0/deals"
 STEAM_API = "https://store.steampowered.com/api/appdetails"
@@ -87,7 +87,7 @@ def steam_details(appid):
 def build(d):
     """Gom thông tin hiển thị. Trả None nếu Steam xác nhận deal không còn đạt mức giảm."""
     cur, orig, pct = num(d["salePrice"]), num(d["normalPrice"]), round(num(d["savings"]))
-    info = {"title": d["title"], "store": STORES[d["storeID"]], "image": d.get("thumb"),
+    info = {"title": d["title"], "store": STORES[d["storeID"]], "image": html.unescape(d.get("thumb") or "") or None,
             "genres": [], "desc": "", "release": None, "rating": None, "meta": None,
             "link": f"https://www.cheapshark.com/redirect?dealID={d['dealID']}"}
     if num(d.get("steamRatingCount")) > 0:
@@ -116,7 +116,7 @@ def build(d):
 
 
 def fmt(i, with_desc=True):
-    e = html.escape
+    e = lambda t: html.escape(t, quote=False)
     lines = [f"🎮 <b>{e(i['title'])}</b> · {i['store']}"]
     if i["cur"] == 0:
         lines.append(f"🆓 <b>MIỄN PHÍ 100%</b> (giá gốc ${i['orig']:,.2f})")
@@ -142,7 +142,11 @@ def fmt(i, with_desc=True):
 def tg(method, fields):
     tok = os.environ["TELEGRAM_BOT_TOKEN"].strip()
     data = urllib.parse.urlencode(fields).encode()
-    urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/{method}", data, timeout=30)
+    try:
+        urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/{method}", data, timeout=30)
+    except urllib.error.HTTPError as ex:
+        print(f"Telegram {method} lỗi {ex.code}: {ex.read().decode('utf-8', 'replace')[:300]}")
+        raise
 
 
 def send(text, dry, image=None):
@@ -154,10 +158,14 @@ def send(text, dry, image=None):
         try:
             tg("sendPhoto", {"chat_id": chat, "photo": image, "caption": text, "parse_mode": "HTML"})
             return
-        except Exception as ex:
-            print("sendPhoto lỗi, chuyển sang tin chữ:", ex)
-    tg("sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML",
-                       "disable_web_page_preview": "true"})
+        except Exception:
+            pass  # ảnh hoặc định dạng lỗi -> thử tin chữ
+    try:
+        tg("sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML",
+                           "disable_web_page_preview": "true"})
+    except urllib.error.HTTPError:  # lỗi định dạng HTML -> gửi chữ thường
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        tg("sendMessage", {"chat_id": chat, "text": plain, "disable_web_page_preview": "true"})
 
 
 def load(path):
@@ -202,7 +210,8 @@ def explain(ex):
     if isinstance(ex, urllib.error.HTTPError) and ex.code in (403, 429):
         return f"Nguồn dữ liệu từ chối hoặc giới hạn truy cập (HTTP {ex.code})."
     if isinstance(ex, urllib.error.HTTPError):
-        return f"Máy chủ phản hồi lỗi HTTP {ex.code}."
+        host = urllib.parse.urlparse(ex.url).netloc
+        return f"Máy chủ {host} phản hồi lỗi HTTP {ex.code}."
     if isinstance(ex, (json.JSONDecodeError, KeyError, TypeError)):
         return "Dữ liệu nhận về có định dạng không như dự kiến. Có thể nguồn đã thay đổi cấu trúc."
     return f"Lỗi kết nối hoặc lỗi không xác định ({type(ex).__name__})."
