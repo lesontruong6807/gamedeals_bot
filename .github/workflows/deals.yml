@@ -1,0 +1,23 @@
+name: game-deals
+on:
+  schedule:
+    - cron: "20 */3 * * *"   # mỗi 3 giờ (UTC)
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: game-deals
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 bot.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - if: always()
+        run: |
+          git config user.name bot && git config user.email bot@users.noreply.github.com
+          git add -A && (git commit -m "update state" && git push) || true
